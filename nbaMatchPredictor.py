@@ -1,257 +1,249 @@
+"""Train, backtest and serve daily NBA matchup forecasts."""
 from __future__ import annotations
 
 import argparse
-import os
-import time
+from datetime import date, datetime
+import hashlib
+from importlib.metadata import version
+import json
+from pathlib import Path
 
+import joblib
 import pandas as pd
-from nba_api.stats.endpoints import BoxScoreAdvancedV2, leaguegamefinder, scoreboardv2
 from nba_api.stats.static import teams
-from requests.exceptions import ConnectionError, ReadTimeout
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score
-from sklearn.model_selection import train_test_split
+from requests.exceptions import RequestException
+
+from nba_data_source import (
+    GAME_FIELDS, NBA_TZ, SEASON_TYPES, add_advanced, atomic_write, collect_games,
+    get_schedule, read_games, season_for, season_range,
+)
+from nba_model import (
+    ADVANCED_MODELS, CANDIDATES, EXTENSIONS, MODEL_VERSION, UNCALIBRATED,
+    build_matchups, evaluation_rows, fit_model,
+    predict, read_context, run_backtest,
+)
+
+TEAMS = {team["full_name"]: team["id"] for team in teams.get_teams()}
+TEAM_NAMES = {team_id: name for name, team_id in TEAMS.items()}
+DEPENDENCIES = ("numpy", "pandas", "scikit-learn", "nba_api", "joblib")
 
 
-DATA_DIR = "nba_data"
-DEFAULT_SEASON = "2023-24"
-BASIC_COLS = ["PTS", "REB", "AST", "STL", "BLK", "FG_PCT", "FT_PCT", "PLUS_MINUS"]
-ADV_COLS = ["OFF_RATING", "DEF_RATING", "NET_RATING", "AST_PCT", "REB_PCT", "EFG_PCT", "TS_PCT"]
-STATS_COLS = BASIC_COLS[:-1] + ADV_COLS
-ROLLING_WINDOW = 5
-DEFAULT_GAMES_PER_TEAM = 45
-
-TEAM_DICT = {team["full_name"]: team["id"] for team in teams.get_teams()}
-ID_TO_NAME = {team_id: name for name, team_id in TEAM_DICT.items()}
-
-
-def fetch_recent_team_games(team_id: int, num_games: int, season: str) -> pd.DataFrame:
-    finder = leaguegamefinder.LeagueGameFinder(team_id_nullable=team_id, season_nullable=season)
-    games = finder.get_data_frames()[0]
-    games["GAME_DATE"] = pd.to_datetime(games["GAME_DATE"])
-    games = games.sort_values("GAME_DATE", ascending=False)
-    return games.head(num_games).sort_values("GAME_DATE")
-
-
-def fetch_advanced_stats_with_retry(
-    team_id: int,
-    games_df: pd.DataFrame,
-    max_retries: int = 3,
-) -> pd.DataFrame:
-    advanced_frames = []
-
-    for game_id in games_df["GAME_ID"]:
-        for attempt in range(max_retries):
-            try:
-                advanced_df = BoxScoreAdvancedV2(game_id=game_id).get_data_frames()[0]
-                team_advanced = advanced_df[advanced_df["TEAM_ID"] == team_id]
-                if not team_advanced.empty:
-                    advanced_frames.append(team_advanced[["GAME_ID"] + ADV_COLS])
-                time.sleep(0.5)
-                break
-            except (ReadTimeout, ConnectionError) as error:
-                wait_seconds = 2**attempt
-                print(f"Retrying advanced stats for {game_id} in {wait_seconds}s: {error}")
-                time.sleep(wait_seconds)
-            except Exception as error:
-                print(f"Skipping advanced stats for {game_id}: {error}")
-                break
-
-    if not advanced_frames:
-        return pd.DataFrame(columns=["GAME_ID"] + ADV_COLS)
-
-    return pd.concat(advanced_frames, ignore_index=True).sort_values("GAME_ID")
-
-
-def collect_team_data(team_name: str, season: str, games_per_team: int) -> pd.DataFrame:
-    team_id = TEAM_DICT[team_name]
-    basic_stats = fetch_recent_team_games(team_id, num_games=games_per_team, season=season)
-    if basic_stats.empty:
-        return pd.DataFrame()
-
-    advanced_stats = fetch_advanced_stats_with_retry(team_id, basic_stats)
-    merged = pd.merge(basic_stats, advanced_stats, on="GAME_ID", how="left")
-    merged["TEAM"] = team_name
-    return merged.sort_values("GAME_DATE").reset_index(drop=True)
-
-
-def add_rolling_features(df: pd.DataFrame) -> pd.DataFrame:
-    available_stats = [
-        column for column in STATS_COLS if column in df.columns and df[column].notna().any()
-    ]
-    if not available_stats:
-        return pd.DataFrame()
-
-    rolling_stats = (
-        df.groupby("TEAM", group_keys=False)[available_stats]
-        .apply(lambda frame: frame.rolling(window=ROLLING_WINDOW, min_periods=1).mean().shift(1))
-        .reset_index(drop=True)
-    )
-    combined = df.reset_index(drop=True).join(rolling_stats, rsuffix="_ROLL")
-    feature_cols = [f"{column}_ROLL" for column in available_stats]
-    return combined.dropna(subset=feature_cols)
-
-
-def get_feature_columns(df: pd.DataFrame) -> list[str]:
-    return [f"{column}_ROLL" for column in STATS_COLS if f"{column}_ROLL" in df.columns]
-
-
-def parse_team_names(team_names: str | None) -> list[str]:
-    if not team_names:
-        return list(TEAM_DICT)
-
-    selected = [team.strip() for team in team_names.split(",") if team.strip()]
-    unknown = [team for team in selected if team not in TEAM_DICT]
-    if unknown:
-        valid_examples = ", ".join(list(TEAM_DICT)[:5])
-        raise ValueError(f"Unknown team name(s): {', '.join(unknown)}. Examples: {valid_examples}")
-    return selected
-
-
-def prepare_dataset(
-    season: str = DEFAULT_SEASON,
-    games_per_team: int = DEFAULT_GAMES_PER_TEAM,
-    team_names: list[str] | None = None,
-) -> pd.DataFrame:
-    print("Collecting NBA team data and computing rolling pre-game features...")
-    all_frames = []
-
-    for team_name in team_names or list(TEAM_DICT):
-        print(f"Fetching data for {team_name}...")
-        team_df = collect_team_data(team_name, season=season, games_per_team=games_per_team)
-        if not team_df.empty:
-            all_frames.append(add_rolling_features(team_df))
-
-    if not all_frames:
-        raise ValueError("No data collected with valid rolling features.")
-
-    full_df = pd.concat(all_frames, ignore_index=True)
-    os.makedirs(DATA_DIR, exist_ok=True)
-    output_path = os.path.join(DATA_DIR, "nba_basic_advanced_rolling_recent.csv")
-    full_df.to_csv(output_path, index=False)
-    print(f"Saved prepared dataset to {output_path}")
-    return full_df
-
-
-def train_model(df: pd.DataFrame) -> RandomForestClassifier:
-    feature_cols = get_feature_columns(df)
-    clean_df = df.dropna(subset=feature_cols + ["PLUS_MINUS"])
-    if clean_df.empty:
-        raise ValueError("No valid data after cleaning for training.")
-
-    X = clean_df[feature_cols]
-    y = (clean_df["PLUS_MINUS"] > 0).astype(int)
-    if y.nunique() < 2:
-        raise ValueError("Training labels contain only one class.")
-
-    stratify = y if y.value_counts().min() >= 2 else None
-    X_train, X_test, y_train, y_test = train_test_split(
-        X,
-        y,
-        test_size=0.2,
-        random_state=42,
-        stratify=stratify,
-    )
-
-    model = RandomForestClassifier(
-        n_estimators=200,
-        random_state=42,
-        class_weight="balanced",
-    )
-    model.fit(X_train, y_train)
-
-    predictions = model.predict(X_test)
-    accuracy = accuracy_score(y_test, predictions)
-    baseline = max(y_test.mean(), 1 - y_test.mean())
-    print(f"Holdout accuracy: {accuracy:.3f}")
-    print(f"Majority-class baseline: {baseline:.3f}")
-    return model
-
-
-def get_latest_rolling_features(team_name: str, df: pd.DataFrame) -> pd.DataFrame | None:
-    feature_cols = get_feature_columns(df)
-    team_games = df[df["TEAM"] == team_name].sort_values("GAME_DATE")
-    if team_games.empty:
-        return None
-
-    features = team_games.iloc[-1][feature_cols]
-    if features.isna().any():
-        return None
-
-    return pd.DataFrame([features.values], columns=feature_cols)
-
-
-def predict_matchup(
-    model: RandomForestClassifier,
-    rolling_df: pd.DataFrame,
-    team1: str,
-    team2: str,
-) -> str | None:
-    team1_stats = get_latest_rolling_features(team1, rolling_df)
-    team2_stats = get_latest_rolling_features(team2, rolling_df)
-
-    if team1_stats is None or team2_stats is None:
-        missing = [team for team, stats in [(team1, team1_stats), (team2, team2_stats)] if stats is None]
-        print(f"Skipping {team1} vs {team2}: missing rolling features for {', '.join(missing)}.")
-        return None
-
-    team1_probability = model.predict_proba(team1_stats)[0][1]
-    team2_probability = model.predict_proba(team2_stats)[0][1]
-    winner = team1 if team1_probability > team2_probability else team2
-    print(
-        f"{team1} win score: {team1_probability:.3f} | "
-        f"{team2} win score: {team2_probability:.3f} -> Predicted winner: {winner}"
-    )
-    return winner
-
-
-def predict_today_games(
-    model: RandomForestClassifier,
-    rolling_df: pd.DataFrame,
-    game_date: str | None = None,
-) -> None:
-    print("\n=== NBA Game Predictions ===")
-    scoreboard = scoreboardv2.ScoreboardV2(game_date=game_date) if game_date else scoreboardv2.ScoreboardV2()
-    games_df = scoreboard.get_data_frames()[0]
-
-    if games_df.empty:
-        print("No games found for the selected date.")
-        return
-
-    for _, row in games_df.iterrows():
-        home_team = ID_TO_NAME.get(row["HOME_TEAM_ID"])
-        away_team = ID_TO_NAME.get(row["VISITOR_TEAM_ID"])
-        if not home_team or not away_team:
-            print("Skipping game with unknown team id.")
+def parse_date(value: str) -> date:
+    for layout in ("%Y-%m-%d", "%m/%d/%Y"):
+        try:
+            return datetime.strptime(value, layout).date()
+        except ValueError:
             continue
-        print(f"\n{away_team} at {home_team}")
-        predict_matchup(model, rolling_df, home_team, away_team)
+    raise argparse.ArgumentTypeError("Use YYYY-MM-DD or MM/DD/YYYY for --game-date.")
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train a simple NBA matchup predictor.")
-    parser.add_argument("--season", default=DEFAULT_SEASON, help="NBA season, such as 2023-24.")
-    parser.add_argument("--games-per-team", type=int, default=DEFAULT_GAMES_PER_TEAM)
-    parser.add_argument("--game-date", default=None, help="Optional scoreboard date in MM/DD/YYYY format.")
-    parser.add_argument("--team1", default="Boston Celtics", help="First team for the mock matchup.")
-    parser.add_argument("--team2", default="Los Angeles Lakers", help="Second team for the mock matchup.")
-    parser.add_argument(
-        "--teams",
-        default=None,
-        help="Optional comma-separated team names to fetch, useful for a quick smoke run.",
+def season_arg(value: str) -> str:
+    if len(value) != 7 or value[4] != "-" or not (value[:4] + value[5:]).isdigit():
+        raise argparse.ArgumentTypeError("Use YYYY-YY for the season, such as 2023-24.")
+    if int(value[5:]) != (int(value[:4]) + 1) % 100:
+        raise argparse.ArgumentTypeError("Season years must be consecutive.")
+    return value
+
+
+def positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("Use an integer greater than zero.")
+    return number
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--season", type=season_arg, help="Last season to load. Defaults to the forecast date's season.")
+    parser.add_argument("--seasons", type=positive_int, default=4, help="Number of seasons to load.")
+    parser.add_argument("--season-type", choices=(*SEASON_TYPES, "all"), default="all")
+    parser.add_argument("--game-date", type=parse_date, help="Forecast date in Eastern time. Defaults to today.")
+    parser.add_argument("--games-per-team", type=positive_int, help="Keep the union of each team's last N fitting games.")
+    parser.add_argument("--team1", choices=TEAMS, help="Home team for a mock matchup.")
+    parser.add_argument("--team2", choices=TEAMS, help="Away team for a mock matchup.")
+    parser.add_argument("--teams", help="Show only scoreboard games involving these comma-separated teams.")
+    parser.add_argument("--mock-only", action="store_true", help="Skip the scoreboard and forecast the mock matchup.")
+    parser.add_argument("--backtest", action="store_true", help="Write expanding-season validation and final holdout results.")
+    parser.add_argument("--holdout-season", type=season_arg, help="Override the latest complete holdout season.")
+    parser.add_argument("--train-only", action="store_true", help="Fit and save a model without querying the scoreboard.")
+    parser.add_argument("--model", choices=("auto", *CANDIDATES, UNCALIBRATED, *EXTENSIONS), default="auto")
+    parser.add_argument("--calibrate", action="store_true", help="Fit sigmoid calibration on earlier, separate dates.")
+    parser.add_argument("--advanced", action="store_true", help="Fetch/cache V3 box scores for exploratory modeling.")
+    parser.add_argument("--context-file", type=Path, help="CSV of timestamped pregame travel and availability snapshots.")
+    parser.add_argument("--games-file", type=Path, help="Read a normalized historical game CSV instead of NBA team logs.")
+    parser.add_argument("--offline", action="store_true", help="Use only local histories and cached advanced team stats.")
+    parser.add_argument("--cache-dir", type=Path, default=Path("nba_data"))
+    parser.add_argument("--output-dir", type=Path, help="Override the generated outputs directory.")
+    parser.add_argument("--save-model", type=Path, help="Save a fitted model bundle to this file.")
+    parser.add_argument("--load-model", type=Path, help="Use an existing trusted local model bundle.")
+    args = parser.parse_args(argv)
+    if args.team1 or args.team2 or args.mock_only:
+        args.team1 = args.team1 or "Boston Celtics"
+        args.team2 = args.team2 or "Los Angeles Lakers"
+    if args.team1 is not None and args.team1 == args.team2:
+        parser.error("Choose two different teams for a mock matchup.")
+    if args.load_model and (args.backtest or args.train_only or args.save_model):
+        parser.error("--load-model is for inference only.")
+    if args.holdout_season and not args.backtest:
+        parser.error("--holdout-season requires --backtest.")
+    return args
+
+
+def mock_schedule(day: date, home: str, away: str) -> pd.DataFrame:
+    return pd.DataFrame([{
+        "game_id": f"mock-{TEAMS[home]}-{TEAMS[away]}", "date": pd.Timestamp(day),
+        "season": season_for(day), "season_type": "Regular Season",
+        "home_id": TEAMS[home], "away_id": TEAMS[away], "neutral": False,
+    }])
+
+
+def forecast_schedule(
+    args: argparse.Namespace, games: pd.DataFrame, day: date, today: date,
+    season_types: tuple[str, ...],
+) -> pd.DataFrame:
+    fixtures = games.loc[games["date"].eq(pd.Timestamp(day)) & games["season_type"].isin(season_types)]
+    if args.mock_only:
+        return mock_schedule(day, args.team1, args.team2)
+    if day < today or args.offline:
+        fields = [*GAME_FIELDS, *[name for name in ("neutral", "tip_at") if name in fixtures]]
+        slate = fixtures[fields]
+    else:
+        slate = get_schedule(day, season_types)
+    if args.teams:
+        names = {name.strip() for name in args.teams.split(",") if name.strip()}
+        if not names or names.difference(TEAMS):
+            raise ValueError(f"Invalid --teams filter: {args.teams}")
+        ids = {TEAMS[name] for name in names}
+        slate = slate.loc[slate["home_id"].isin(ids) | slate["away_id"].isin(ids)]
+    if args.team1 is not None:
+        slate = pd.concat([slate, mock_schedule(day, args.team1, args.team2)], ignore_index=True)
+    return slate
+
+
+def fingerprint(frame: pd.DataFrame) -> str:
+    return hashlib.sha256(frame.to_csv(index=False).encode()).hexdigest()
+
+
+def train_bundle(
+    rows: pd.DataFrame, kind: str, args: argparse.Namespace, day: date, snapshot_id: str,
+) -> dict:
+    before = rows.loc[rows["date"] < pd.Timestamp(day)]
+    training = evaluation_rows(before, args.games_per_team)
+    fallback = None
+    if kind in EXTENSIONS:
+        fallback = fit_model(training, "logistic", args.calibrate)
+    try:
+        model = fit_model(training, kind, args.calibrate)
+    except ValueError:
+        if fallback is None:
+            raise
+        print(f"Insufficient {kind} training coverage. Using the basic logistic model.")
+        model, fallback = fallback, None
+    training_end = training["date"].max().date()
+    return {
+        "version": MODEL_VERSION, "model": model, "fallback": fallback,
+        "cutoff": day.isoformat(), "training_start": training["date"].min().date().isoformat(),
+        "training_end": training_end.isoformat(), "training_games": len(training),
+        "data_sha256": snapshot_id,
+        "dependencies": {name: version(name) for name in DEPENDENCIES},
+    }
+
+
+def load_bundle(path: Path, day: date) -> dict:
+    bundle = joblib.load(path)
+    if bundle.get("version") != MODEL_VERSION:
+        raise ValueError(f"Model file uses an incompatible feature version: {path}")
+    if day <= date.fromisoformat(bundle["training_end"]):
+        raise ValueError(f"The saved model trained through {bundle['training_end']}. "
+                         "Use a later forecast date or train a model before this date.")
+    return bundle
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    today = datetime.now(NBA_TZ).date()
+    day = args.game_date or today
+    season_types = SEASON_TYPES if args.season_type == "all" else (args.season_type,)
+    history_types = (
+        SEASON_TYPES if args.season_type in {"all", "Playoffs"} else
+        tuple(kind for kind in SEASON_TYPES if kind in {"Regular Season", args.season_type})
     )
-    return parser.parse_args()
+    cache_dir = args.cache_dir
+    output_dir = args.output_dir or cache_dir / "runs"
+    last_season = args.season or season_for(day)
+    if args.backtest and not args.save_model and not args.season:
+        active_start = int(season_for(min(day, today))[:4])
+        last_season = args.holdout_season or season_for(date(active_start, 6, 30))
+    seasons = season_range(last_season, args.seasons)
+    try:
+        saved = load_bundle(args.load_model, day) if args.load_model else None
+        kind = saved["model"]["kind"] if saved else ("logistic" if args.model == "auto" else args.model)
+        if args.games_file:
+            games = read_games(args.games_file)
+            if args.season:
+                games = games.loc[games["season"].isin(seasons)]
+        else:
+            games = collect_games(cache_dir, seasons, history_types, args.offline)
+        games = games.loc[games["date"].le(pd.Timestamp(day))].reset_index(drop=True)
+        if games.empty:
+            raise ValueError("No completed NBA game history is available for this run.")
+        expected = games["date"].lt(pd.Timestamp(day))
+        if args.advanced or kind in ADVANCED_MODELS:
+            earlier = add_advanced(games.loc[expected], cache_dir, args.offline)
+            games = pd.concat([earlier, games.loc[~expected]], ignore_index=True)
+        context = read_context(args.context_file) if args.context_file is not None else None
+        games_before = games.loc[games["date"].lt(pd.Timestamp(day))]
+        context_id = fingerprint(context) if context is not None else ""
+        snapshot_id = hashlib.sha256((fingerprint(games_before) + context_id).encode()).hexdigest()
+        slate = None
+        if not (args.train_only or args.backtest):
+            slate = forecast_schedule(args, games, day, today, season_types)
+            if slate.empty:
+                print(f"No matching NBA games for {day}.")
+                return 0
+        features = build_matchups(games, slate, context)
+        training_features = features.loc[features["season_type"].isin(season_types)]
+        if args.backtest:
+            complete = training_features.loc[training_features["season"].lt(season_for(min(day, today)))]
+            selected = run_backtest(complete, output_dir, args.holdout_season, args.calibrate, args.games_per_team)
+            metadata = {
+                "model_version": MODEL_VERSION, "data_sha256": snapshot_id, "as_of": day.isoformat(),
+                "season_types": season_types, "games_per_team": args.games_per_team,
+                "calibration_requested": args.calibrate, "selected_on_validation": selected,
+                "dependencies": {name: version(name) for name in DEPENDENCIES},
+            }
+            atomic_write(output_dir / "backtest.json", lambda path: path.write_text(
+                json.dumps(metadata, indent=2) + "\n", encoding="utf-8",
+            ))
+            if args.model == "auto":
+                kind = selected
+            if not args.save_model:
+                return 0
+        bundle = saved if saved is not None else train_bundle(training_features, kind, args, day, snapshot_id)
+        if args.save_model or args.train_only:
+            artifact = args.save_model or output_dir / "model.joblib"
+            atomic_write(artifact, lambda path: joblib.dump(bundle, path))
+            print(f"Saved {bundle['model']['kind']} model to {artifact}. Trained through {bundle['training_end']}.")
+        if slate is not None:
+            rows = features.loc[features["game_id"].isin(slate["game_id"])]
+            predictions = predict(bundle["model"], rows, bundle["fallback"])
+            predictions["model_version"] = MODEL_VERSION
+            predictions["forecast_date"] = day.isoformat()
+            predictions["training_end"] = bundle["training_end"]
+            predictions["feature_data_sha256"] = snapshot_id
+            predictions["training_data_sha256"] = bundle["data_sha256"]
+            for game in predictions.itertuples(index=False):
+                home = TEAM_NAMES.get(game.home_id, str(game.home_id))
+                away = TEAM_NAMES.get(game.away_id, str(game.away_id))
+                print(f"{away} at {home} | {home} {game.home_probability:.1%} | "
+                      f"{away} {game.away_probability:.1%} | {game.model}")
+            path = output_dir / f"forecasts-{day}.csv"
+            atomic_write(path, lambda location: predictions.to_csv(location, index=False))
+        return 0
+    except (ValueError, KeyError, OSError, RequestException) as error:
+        print(f"NBA predictor: {error}")
+        return 1
 
 
 if __name__ == "__main__":
-    args = parse_args()
-    selected_teams = parse_team_names(args.teams)
-    rolling_df = prepare_dataset(
-        season=args.season,
-        games_per_team=args.games_per_team,
-        team_names=selected_teams,
-    )
-    trained_model = train_model(rolling_df)
-    predict_today_games(trained_model, rolling_df, game_date=args.game_date)
-    print(f"\n=== Mock Matchup: {args.team1} vs {args.team2} ===")
-    predict_matchup(trained_model, rolling_df, args.team1, args.team2)
+    raise SystemExit(main())
