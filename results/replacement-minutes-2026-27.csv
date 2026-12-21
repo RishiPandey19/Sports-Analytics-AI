@@ -1,0 +1,5 @@
+cohort,model,team_games,players,mae_minutes,rmse_minutes
+all_qualifying,baseline,215,2715,5.321112415319792,6.937554585923951
+all_qualifying,coach,215,2715,5.287478507163287,6.901657938721792
+coach_history_available,baseline,106,1341,5.158407523243171,6.6983708461283875
+coach_history_available,coach,106,1341,5.0903120268636695,6.622868282644079

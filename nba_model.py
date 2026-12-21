@@ -16,6 +16,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from nba_data_source import ADVANCED, NBA_TZ, atomic_write
+from nba_rotation import ROTATION
 
 MODEL_VERSION = "matchup-v2"
 HOME_ELO = 65
@@ -43,6 +44,7 @@ UNCALIBRATED = "logistic_uncalibrated"
 EXTENSIONS = {
     "advanced": ADVANCED_COLUMNS, "advanced-v4": ADVANCED_V4_COLUMNS, "travel": CONTEXT[:1],
     "availability": CONTEXT[1:], "context": CONTEXT,
+    "rotation-logistic": (*CONTEXT[1:], *ROTATION), "rotation-forest": (*CONTEXT[1:], *ROTATION),
 }
 STRENGTH_COLUMNS = ("elo_diff", "home_court", "playoffs", "home_games", "away_games")
 FORM_COLUMNS = tuple(column for column in MATCHUP_COLUMNS if column.startswith((
@@ -134,7 +136,8 @@ def read_context(path: Path) -> pd.DataFrame:
     if not context["available_at"].str.contains(r"(?:Z|[+-]\d\d:\d\d)$", na=False).all():
         raise ValueError("Context timestamps require a UTC offset or Z.")
     context["available_at"] = pd.to_datetime(context["available_at"], utc=True, format="mixed")
-    context[list(CONTEXT)] = context[list(CONTEXT)].apply(pd.to_numeric, errors="raise")
+    numeric = [field for field in (*CONTEXT, *TEAM_CONTEXT, *ROTATION) if field in context]
+    context[numeric] = context[numeric].apply(pd.to_numeric, errors="raise")
     if context.duplicated(["game_id", "available_at"]).any():
         raise ValueError("Context snapshots must be unique per game and available_at timestamp.")
     return context.sort_values("available_at")
@@ -215,13 +218,13 @@ def build_matchups(
                 row[f"{side}_advanced_boxscore"] = all(
                     pd.notna(getattr(target, f"{side}_nba_{name}", np.nan)) for name in ADVANCED.values()
                 )
-            row.update(dict.fromkeys((*CONTEXT, *TEAM_CONTEXT), np.nan))
+            row.update(dict.fromkeys((*CONTEXT, *TEAM_CONTEXT, *ROTATION), np.nan))
             if target.game_id in snapshots:
                 cutoff = context_cutoff(day, getattr(target, "tip_at", None))
                 available = snapshots[target.game_id].loc[lambda frame: frame["available_at"] <= cutoff]
                 if not available.empty:
                     snapshot = available.iloc[-1]
-                    row.update({key: snapshot[key] for key in (*CONTEXT, *TEAM_CONTEXT) if key in snapshot})
+                    row.update({key: snapshot[key] for key in (*CONTEXT, *TEAM_CONTEXT, *ROTATION) if key in snapshot})
             output.append(row)
 
         updates = defaultdict(float)
@@ -259,7 +262,7 @@ def evaluation_rows(rows: pd.DataFrame, games_per_team: int | None = None) -> pd
 
 def make_estimator(kind: str):
     imputer = SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)
-    if kind != "forest":
+    if kind not in {"forest", "rotation-forest"}:
         return make_pipeline(imputer, StandardScaler(), LogisticRegression(C=0.2, max_iter=2000))
     return make_pipeline(imputer, RandomForestClassifier(
         n_estimators=200, min_samples_leaf=15, max_features=0.6, random_state=42, n_jobs=2,

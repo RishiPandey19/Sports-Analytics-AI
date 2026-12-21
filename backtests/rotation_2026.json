@@ -1,0 +1,16 @@
+{
+  "holdout_start": "2026-10-01",
+  "holdout_end": "2026-12-11",
+  "development_end": "2026-06-30",
+  "archive_ref": "ffc5291a5469b163733fdee170d789be73a49bb5",
+  "metric": "log_loss",
+  "blend_weights_forest": [
+    0,
+    0.25,
+    0.5,
+    0.75,
+    1
+  ],
+  "market_cutoff_minutes": 60,
+  "market_max_snapshot_age_minutes": 20
+}

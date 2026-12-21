@@ -2,6 +2,21 @@
 
 A Python project that forecasts NBA matchup winners. Each forecast gives one home-win probability and its away-win complement.
 
+## Results at a glance
+
+I built a pregame forecasting pipeline that aligns team and player data by date, evaluates models on later games, and measures the effect of injury and lineup information. Game-result features use only prior dates. When a scheduled tip is available, injury snapshots are cut off one hour before tip.
+
+| Evaluation | Sample | Main result |
+|---|---:|---|
+| Five-season backtest | 1,321 games in the 2025–26 holdout | Random Forest reached **67.8% winner accuracy** with **0.6086 log loss**. Elo reached 67.1% with 0.6130 log loss. |
+| Advanced V4 comparison | 1,197 matched 2025–26 games | V4 reached **67.1%** and **0.6039 log loss**. Random Forest led on the same games at 68.6% and 0.6016. |
+| Availability and rotation experiment | 355 games in the October 1–December 11, 2026 test window | The validation-selected rotation blend had the lowest log loss (**0.6289**). Rotation-aware logistic had the highest winner accuracy (**65.9%**). |
+| Coach-specific replacement minutes | 106 team-games with at least two prior comparable absences | Average player-minute error declined from **5.16 to 5.09 minutes** against the existing allocator. |
+
+Accuracy measures winner picks. Lower log loss means better probability forecasts. The rotation blend's edge over plain Random Forest was small and its uncertainty interval included zero. The coach experiment measures minutes, and the same-cutoff sportsbook comparison still needs historical odds snapshots.
+
+**Results files:** [2025–26 holdout](results/nba-2025-26-holdout.csv) · [Advanced V4 matched comparison](results/advanced-v4-2025-26.csv) · [2026–27 rotation experiment](results/rotation-2026-27.csv) · [Coach replacement minutes](results/replacement-minutes-2026-27.csv)
+
 ## Setup
 
 Use Python 3.10 or later.
@@ -10,7 +25,10 @@ Use Python 3.10 or later.
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+python -m unittest discover -s tests -v
 ```
+
+Tests run offline after dependencies are installed. Live forecasts fetch NBA data. The archive and backtest sections below describe the inputs for replaying the results.
 
 ## Forecasts
 
@@ -82,6 +100,34 @@ python nbaMatchPredictor.py --offline --advanced --calibrate --backtest --holdou
 ```
 
 Travel is the straight-line distance from the team's previous game city to the current one. Actual itineraries may differ. Injury impact weights each listed player's average minutes from up to 10 earlier appearances for the same team by reported status. The archive calculation uses the latest official matchup report within the cutoff. An absent, unsubmitted, or unresolved report leaves the corresponding team's estimate missing. These archive files supply traditional boxes and injury reports. V3 advanced coverage depends on the local advanced box-score cache.
+
+## Player rotation experiment
+
+The rotation models estimate minutes lost to reported absences and the difference between the missing players' prior box-score impact and that of likely replacements. The replacement estimate allocates open minutes to the recent rotation, with caps on projected extra minutes. It uses recency-weighted minutes and Game Score, shrinks noisy per-minute estimates, and updates uncertain injury-status probabilities only after each date's games. It does not predict a coach's exact lineup. Use `--model rotation-logistic` or `--model rotation-forest` with a context CSV that includes the new rotation columns from `nba_archive.py`.
+
+```bash
+python nba_archive.py nba_data/hoopr-source nba_data/rotation-normalized \
+  --end-years 2022 2023 2024 2025 2026 2027 --through 2026-12-11
+python nba_rotation_backtest.py \
+  --games-file nba_data/rotation-normalized/games.csv \
+  --context-file nba_data/rotation-normalized/context.csv \
+  --protocol backtests/rotation_2026.json --output-dir nba_data/runs/rotation-holdout
+```
+
+The archive preparation also needs the three 2027 parquet files listed above. A normalized game snapshot with NBA advanced-stat columns enables V4 as an additional baseline. The experiment uses the development seasons to choose the logistic/forest blend by log loss, then evaluates the frozen blend in the later holdout.
+
+To benchmark against sportsbooks, add `--market-file PATH` with `game_id,book,observed_at,home_decimal,away_decimal`. Use a stable sportsbook brand name and an actual observation timestamp with a UTC offset. The benchmark takes the latest quote from each book at or within 20 minutes before the forecast cutoff, one hour before tip. It removes margin from each book's pair of prices and takes the median across at least two books. The comparison uses only games with both model forecasts and qualifying quotes. Market prices are used only for evaluation.
+
+### Coach-specific replacement minutes
+
+Add the archive's `coaches_2026.parquet` and `coaches_2027.parquet` to the source directory and run:
+
+```bash
+python nba_replacement_backtest.py nba_data/hoopr-source nba_data/runs/replacement-holdout \
+  --start 2026-10-01 --end 2026-12-11
+```
+
+The experiment applies when exactly one player whose usual projection is at least 20 minutes is listed Out. The coach-specific allocator needs at least two earlier absences for that player under the same team and head coach. The report compares both allocators on identical observations, with actual minutes scaled to 240 per team to account for overtime. The season-level coach archive does not date midseason coaching changes, so team-seasons with ambiguous head-coach assignments are excluded. This experiment scores player minutes separately from the game-winner model.
 
 ## Regression tests
 

@@ -11,6 +11,7 @@ import pandas as pd
 
 from nba_data_source import NBA_TZ, atomic_write, validate_games
 from nba_model import CONTEXT, TEAM_CONTEXT, context_cutoff
+from nba_rotation import ROTATION, RotationHistory
 
 SEASON_TYPES = {"2": "Regular Season", "4": "Playoffs", "5": "PlayIn"}
 BOX_FIELDS = {
@@ -57,7 +58,9 @@ def archived_schedule(directory: Path, seasons: list[int]) -> pd.DataFrame:
     return games.sort_values(["date", "tip_at", "game_id"])
 
 
-def archived_boxscores(directory: Path, seasons: list[int], schedule: pd.DataFrame) -> pd.DataFrame:
+def archived_boxscores(
+    directory: Path, seasons: list[int], schedule: pd.DataFrame, through: pd.Timestamp | None = None,
+) -> pd.DataFrame:
     stats = pd.concat([pd.read_parquet(
         directory / f"team_boxscores_{season}.parquet",
         columns=["game_id", "team_id", "side", *BOX_FIELDS],
@@ -65,7 +68,8 @@ def archived_boxscores(directory: Path, seasons: list[int], schedule: pd.DataFra
     eligible = schedule.loc[schedule["season_type"].notna()].copy()
     counts = eligible.loc[eligible["season_type"].eq("Regular Season")].groupby("season").size()
     for season in seasons:
-        if season >= 2022 and counts.get(season, 0) != 1230:
+        complete = through is None or through >= pd.Timestamp(season, 7, 1)
+        if complete and season >= 2022 and counts.get(season, 0) != 1230:
             raise ValueError(f"The schedule for {season - 1}-{season % 100:02d} lacks 1,230 regular-season games.")
     for side in ("home", "away"):
         team_stats = stats.loc[stats["side"].eq(side)].drop(columns="side").rename(
@@ -112,15 +116,22 @@ def travel_by_game(schedule: pd.DataFrame) -> dict:
 
 
 def player_minutes(directory: Path, seasons: list[int], schedule: pd.DataFrame) -> dict:
+    weights = {
+        "points": 1, "field_goals_made": 0.4, "field_goals_attempted": -0.7,
+        "free_throws_attempted": -0.4, "free_throws_made": 0.4, "rebounds_offensive": 0.7,
+        "rebounds_defensive": 0.3, "steals": 1, "assists": 0.7, "blocks": 0.7,
+        "fouls_personal": -0.4, "turnovers": -1,
+    }
     players = pd.concat([pd.read_parquet(
         directory / f"player_boxscores_{season}.parquet",
-        columns=["game_id", "team_id", "person_id", "minutes"],
+        columns=["game_id", "team_id", "person_id", "minutes", *weights],
     ) for season in seasons], ignore_index=True)
     players = players.merge(schedule[["game_id"]], on="game_id", validate="many_to_one")
     parts = players["minutes"].str.extract(r"^(\d+):(\d{2})$")
     players["played"] = pd.to_numeric(parts[0]) + pd.to_numeric(parts[1]) / 60
     players = players.loc[players["played"].gt(0)]
-    return {key: list(zip(frame["person_id"], frame["played"])) for key, frame in players.groupby(
+    players["game_score"] = players[list(weights)].fillna(0).mul(pd.Series(weights)).sum(axis=1)
+    return {key: list(zip(frame["person_id"], frame["played"], frame["game_score"])) for key, frame in players.groupby(
         ["game_id", "team_id"], sort=False,
     )}
 
@@ -140,7 +151,7 @@ def unavailable_minutes(team_rows: pd.DataFrame | None, recent: dict, season: in
     return total
 
 
-def context_snapshots(directory: Path, seasons: list[int], schedule: pd.DataFrame) -> pd.DataFrame:
+def pregame_reports(directory: Path, seasons: list[int], schedule: pd.DataFrame) -> pd.DataFrame:
     reports = pd.concat([pd.read_parquet(
         directory / f"injury_report_{season}.parquet",
         columns=["game_id", "report_datetime", "team_id", "person_id", "report_player_name", "current_status"],
@@ -153,14 +164,21 @@ def context_snapshots(directory: Path, seasons: list[int], schedule: pd.DataFram
     reports = reports.merge(schedule[["game_id", "cutoff"]], on="game_id", validate="many_to_one")
     reports = reports.loc[reports["available_at"].le(reports["cutoff"])]
     latest = reports.groupby("game_id")["available_at"].transform("max")
-    reports = reports.loc[reports["available_at"].eq(latest)].drop_duplicates(
+    return reports.loc[reports["available_at"].eq(latest)].drop_duplicates(
         ["game_id", "team_id", "report_player_name", "current_status"],
     )
+
+
+def context_snapshots(directory: Path, seasons: list[int], schedule: pd.DataFrame) -> pd.DataFrame:
+    reports = pregame_reports(directory, seasons, schedule)
+    schedule = schedule.copy()
+    schedule["cutoff"] = [context_cutoff(day, tip) for day, tip in zip(schedule["date"], schedule["tip_at"])]
     team_reports = dict(tuple(reports.groupby(["game_id", "team_id"], sort=False)))
     report_times = reports.groupby("game_id")["available_at"].max().to_dict()
     travel = travel_by_game(schedule)
     played = player_minutes(directory, seasons, schedule)
     recent = defaultdict(list)
+    rotation = RotationHistory()
     output = []
     for _, day_games in schedule.groupby("date", sort=True):
         for game in day_games.itertuples(index=False):
@@ -173,16 +191,25 @@ def context_snapshots(directory: Path, seasons: list[int], schedule: pd.DataFram
             missing_away = unavailable_minutes(
                 team_reports.get((game.game_id, game.away_id)), recent, game.season, game.away_id,
             )
+            lost_home, impact_home = rotation.estimate(
+                team_reports.get((game.game_id, game.home_id)), game.season, game.home_id,
+            )
+            lost_away, impact_away = rotation.estimate(
+                team_reports.get((game.game_id, game.away_id)), game.season, game.away_id,
+            )
             output.append({
                 "game_id": game.game_id, "available_at": game.cutoff.isoformat(),
                 "injury_report_at": report_times.get(game.game_id),
                 **dict(zip(CONTEXT, (miles_home - miles_away, missing_home - missing_away))),
                 **dict(zip(TEAM_CONTEXT, (miles_home, miles_away, missing_home, missing_away))),
+                **dict(zip(ROTATION, (lost_home - lost_away, lost_home + lost_away, impact_home - impact_away))),
             })
         # Update after all games on a date, so even a later tip cannot see that day's results.
         for game in day_games.itertuples(index=False):
             for team in (game.home_id, game.away_id):
-                for player, minutes in played.get((game.game_id, team), []):
+                performances = played.get((game.game_id, team), [])
+                rotation.observe(team_reports.get((game.game_id, team)), game.season, team, performances)
+                for player, minutes, _ in performances:
                     recent[game.season, team, player].append(minutes)
     return pd.DataFrame(output)
 
@@ -192,10 +219,13 @@ def main() -> None:
     parser.add_argument("source_dir", type=Path)
     parser.add_argument("output_dir", type=Path)
     parser.add_argument("--end-years", type=int, nargs="+", required=True)
+    parser.add_argument("--through", type=pd.Timestamp, help="Last game date, inclusive. Allows a partial final season.")
     args = parser.parse_args()
     seasons = sorted(set(args.end_years))
     schedule = archived_schedule(args.source_dir, seasons)
-    games = archived_boxscores(args.source_dir, seasons, schedule)
+    if args.through is not None:
+        schedule = schedule.loc[schedule["date"].le(args.through)]
+    games = archived_boxscores(args.source_dir, seasons, schedule, args.through)
     context = context_snapshots(args.source_dir, seasons, schedule)
     for name, table in (("games", games), ("context", context)):
         atomic_write(args.output_dir / f"{name}.csv", lambda path: table.to_csv(path, index=False))

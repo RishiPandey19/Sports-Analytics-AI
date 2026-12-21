@@ -16,6 +16,9 @@ from nba_model import (
     run_backtest,
 )
 from nbaMatchPredictor import forecast_schedule, main
+from nba_rotation import RotationHistory, RotationProjection
+from nba_replacement_backtest import learned_preferences, minutes_prediction
+from nba_rotation_backtest import market_consensus
 
 
 def game(day, game_id, home=1, away=2, home_win=1, home_points=None):
@@ -32,6 +35,19 @@ def game(day, game_id, home=1, away=2, home_win=1, home_points=None):
 
 
 class PredictorTests(unittest.TestCase):
+    def test_coach_history_shifts_minutes_to_a_prior_replacement(self):
+        project = RotationProjection(
+            list(range(9)), np.full(9, 240 / 9), np.ones(9), np.array([1.0, *([0.0] * 8)]),
+        )
+        case = {1: 0.9, 0: 0.1}
+        self.assertIsNone(learned_preferences(project, [case]))
+        learned = learned_preferences(project, [case, case])
+        baseline = minutes_prediction(project)
+        coach = minutes_prediction(project, learned)
+        self.assertEqual(coach[0], 0)
+        self.assertGreater(coach[1], baseline[1])
+        self.assertAlmostEqual(sum(coach.values()), 240)
+
     def test_same_day_and_future_results_cannot_change_pregame_features(self):
         first = game("2023-11-01", "first")
         nearby = game("2023-11-02", "nearby", home=3, away=1)
@@ -74,16 +90,47 @@ class PredictorTests(unittest.TestCase):
             ("target", pd.Timestamp("2023-11-02 17:30"), 1, 10, "Player A", "Available"),
             ("target", pd.Timestamp("2023-11-02 17:30"), 2, 20, "Player B", "Out"),
         ], columns=["game_id", "report_datetime", "team_id", "person_id", "report_player_name", "current_status"])
-        played = pd.DataFrame([
-            ("first", 1, 10, "30:00"), ("first", 2, 20, "22:00"), ("target", 1, 10, "40:00"),
-        ], columns=["game_id", "team_id", "person_id", "minutes"])
-        with patch("nba_archive.pd.read_parquet", side_effect=[reports, played]):
+        played = {("first", 1): [(10, 30.0, 12.0)], ("first", 2): [(20, 22.0, 11.0)],
+                  ("target", 1): [(10, 40.0, 22.0)]}
+        with patch("nba_archive.pd.read_parquet", return_value=reports), patch(
+            "nba_archive.player_minutes", return_value=played,
+        ):
             features = context_snapshots(Path("."), [2024], schedule).set_index("game_id")
         self.assertEqual(features.loc["target", "unavailable_minutes_diff"], 30.0)
         self.assertEqual(features.loc["target", "travel_miles_diff"], 0.0)
         self.assertGreater(features.loc["target", "home_travel_miles"], 100)
         self.assertTrue(np.isnan(features.loc["first", "home_travel_miles"]))
         self.assertEqual(travel_miles((40.0, -74.0), (40.0, -74.0)), 0.0)
+
+    def test_rotation_replacements_and_market_cutoff(self):
+        rotation = RotationHistory()
+        strong = (1, 35.0, 31.0)
+        performance = [strong, *[(player, 25.0, 6.0) for player in range(2, 10)]]
+        for _ in range(3):
+            rotation.observe(None, 2027, 123, performance)
+        absent = pd.DataFrame({"person_id": [1], "current_status": ["Out"]})
+        available = absent.assign(current_status="Available")
+        self.assertEqual(rotation.estimate(available, 2027, 123), (0.0, 0.0))
+        lost_minutes, lost_impact = rotation.estimate(absent, 2027, 123)
+        self.assertGreater(lost_minutes, 30)
+        self.assertGreater(lost_impact, 0)
+        self.assertTrue(np.isnan(rotation.estimate(absent.assign(person_id=np.nan), 2027, 123)[0]))
+        quotes = [
+            ("g", "a", "2026-11-01T20:40Z", 2.0, 1.8),
+            ("g", "a", "2026-11-01T20:55Z", 1.5, 2.5),
+            ("g", "b", "2026-11-01T21:00Z", 2.0, 2.0),
+            ("g", "b", "2026-11-01T21:01Z", 8.0, 1.01),
+            ("g", "c", "2026-11-01T20:10Z", 8.0, 1.01),
+        ]
+        games = pd.DataFrame({"game_id": ["g"], "tip_at": ["2026-11-01T22:00Z"]})
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "market.csv"
+            pd.DataFrame(quotes, columns=[
+                "game_id", "book", "observed_at", "home_decimal", "away_decimal",
+            ]).to_csv(path, index=False)
+            market = market_consensus(games, path, 20).loc["g"]
+        self.assertEqual(market["market_books"], 2)
+        self.assertAlmostEqual(market["market"], 0.5625)
 
     def test_source_pairs_one_game_and_rejects_duplicate_advanced_teams(self):
         rows = []
